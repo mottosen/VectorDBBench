@@ -164,11 +164,40 @@ class Milvus(VectorDB):
             utility.wait_for_index_building_complete(self.collection_name, index_name=self._vector_index_name)
 
             def wait_index():
+                # `pending_index_rows` ALONE IS NOT A TERMINATION CONDITION. After a manual
+                # compaction Milvus 2.6.20 can report the index finished and every row indexed
+                # while leaving the pending counter at the full row count, which made this loop
+                # spin forever with no timeout and no output. Measured on BIGANN_100M, 90 sealed
+                # segments, all 90 holding `_disk.index` in object storage:
+                #
+                #   {'total_rows': 100000000, 'indexed_rows': 100000000,
+                #    'pending_index_rows': 100000000, 'state': 'Finished'}
+                #
+                # The second exit is deliberately NARROW -- state Finished AND every row
+                # indexed, never state alone. Breaking on `Finished` while rows are genuinely
+                # outstanding would run the search against a partly built index and report it
+                # as the index's own throughput, which is worse than hanging: a hang is
+                # visible and a brute-force scan wearing an index's name is not.
+                waited = 0
                 while True:
                     progress = utility.index_building_progress(self.collection_name, index_name=self._vector_index_name)
                     if progress.get("pending_index_rows", -1) == 0:
                         break
+                    total = progress.get("total_rows", 0)
+                    indexed = progress.get("indexed_rows", 0)
+                    if progress.get("state") == "Finished" and total and indexed >= total:
+                        log.warning(
+                            f"index reports Finished with {indexed}/{total} rows indexed but "
+                            f"pending_index_rows={progress.get('pending_index_rows')}; treating "
+                            f"the build as complete. Progress: {progress}"
+                        )
+                        break
+                    # Logged periodically because the silent version of this loop is
+                    # indistinguishable from a working build for as long as it runs.
+                    if waited % 60 == 0:
+                        log.info(f"waiting for index building, {waited}s elapsed: {progress}")
                     time.sleep(5)
+                    waited += 5
 
             wait_index()
 
