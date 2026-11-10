@@ -164,36 +164,35 @@ class Milvus(VectorDB):
             utility.wait_for_index_building_complete(self.collection_name, index_name=self._vector_index_name)
 
             def wait_index():
-                # `pending_index_rows` ALONE IS NOT A TERMINATION CONDITION. After a manual
-                # compaction Milvus 2.6.20 can report the index finished and every row indexed
-                # while leaving the pending counter at the full row count, which made this loop
-                # spin forever with no timeout and no output. Measured on BIGANN_100M, 90 sealed
-                # segments, all 90 holding `_disk.index` in object storage:
+                # `pending_index_rows == 0` IS THE ONLY TERMINATION CONDITION, and the second
+                # call below -- after the compaction -- is where it earns its keep. Compaction
+                # merges the sealed segments into one and the merged segment needs its DiskANN
+                # index built from scratch; while that runs, Milvus reports
                 #
-                #   {'total_rows': 100000000, 'indexed_rows': 100000000,
-                #    'pending_index_rows': 100000000, 'state': 'Finished'}
+                #   {'total_rows': N, 'indexed_rows': N, 'pending_index_rows': N,
+                #    'state': 'Finished'}
                 #
-                # The second exit is deliberately NARROW -- state Finished AND every row
-                # indexed, never state alone. Breaking on `Finished` while rows are genuinely
-                # outstanding would run the search against a partly built index and report it
-                # as the index's own throughput, which is worse than hanging: a hang is
-                # visible and a brute-force scan wearing an index's name is not.
+                # because `indexed_rows` and `state` still describe the segments being
+                # replaced, while `pending_index_rows` describes the one that replaces them.
+                # Measured on BIGANN_100M/S1 2026-10-27: insert 6728 s, then 23678 s (6.58 h)
+                # of post-compaction rebuild, after which the collection serves S = 1.
+                #
+                # DO NOT ADD AN EXIT ON `state == 'Finished'`. That is exactly the state above,
+                # so it fires one millisecond after `wait_for_compaction_completed` returns and
+                # `_post_insert` hands back a collection that still holds every pre-compaction
+                # segment. Measured consequence (2026-11-07, since reverted): the S = 1 anchor
+                # leaves served 90 and 54 sealed segments, every query fanned across all of
+                # them, and reads/query came out 81x and 44x the L0 reference -- a fan-out
+                # artifact wearing the anchor's name. A long wait is visible; that is not.
                 waited = 0
                 while True:
                     progress = utility.index_building_progress(self.collection_name, index_name=self._vector_index_name)
                     if progress.get("pending_index_rows", -1) == 0:
                         break
-                    total = progress.get("total_rows", 0)
-                    indexed = progress.get("indexed_rows", 0)
-                    if progress.get("state") == "Finished" and total and indexed >= total:
-                        log.warning(
-                            f"index reports Finished with {indexed}/{total} rows indexed but "
-                            f"pending_index_rows={progress.get('pending_index_rows')}; treating "
-                            f"the build as complete. Progress: {progress}"
-                        )
-                        break
                     # Logged periodically because the silent version of this loop is
-                    # indistinguishable from a working build for as long as it runs.
+                    # indistinguishable from a wedged one for as long as it runs -- which is
+                    # what cost 8 h of diagnosis before the heartbeat existed. Hours here are
+                    # normal at 100M; see the measurement above.
                     if waited % 60 == 0:
                         log.info(f"waiting for index building, {waited}s elapsed: {progress}")
                     time.sleep(5)
