@@ -43,20 +43,45 @@ class PgVectorScaleIndexConfig(BaseModel, DBCaseConfig):
     create_index_before_load: bool = False
     create_index_after_load: bool = True
 
+    # L2 AND INNER PRODUCT, NOT COSINE ALONE. Upstream returned "" for every metric but
+    # cosine, and "" is not a failure here -- it is spliced straight into
+    # `CREATE INDEX ... USING diskann (embedding )` and into `ORDER BY embedding  %s`, so a
+    # non-cosine corpus produced malformed SQL rather than a named refusal. BIGANN_100M is
+    # L2 (its leaves carry custom_dataset_metric_type: "L2"), so without this the whole
+    # BIGANN arm of L3 is unrunnable. pgvectorscale ships all three opclasses.
+    #
+    # An unsupported metric now RAISES. Returning "" let a typo in a case config reach the
+    # database as a syntax error pointing at generated SQL, which says nothing about the
+    # config that caused it.
+    _OPCLASS = {
+        MetricType.COSINE: "vector_cosine_ops",
+        MetricType.L2: "vector_l2_ops",
+        MetricType.IP: "vector_ip_ops",
+    }
+    _OPERATOR = {MetricType.COSINE: "<=>", MetricType.L2: "<->", MetricType.IP: "<#>"}
+    _DISTANCE_FN = {
+        MetricType.COSINE: "cosine_distance",
+        MetricType.L2: "l2_distance",
+        MetricType.IP: "inner_product",
+    }
+
+    def _require(self, table: dict, what: str):
+        try:
+            return table[self.metric_type]
+        except KeyError:
+            raise ValueError(
+                f"pgvectorscale has no {what} for metric_type={self.metric_type!r}; "
+                f"supported: {', '.join(str(m) for m in table)}"
+            ) from None
+
     def parse_metric(self) -> str:
-        if self.metric_type == MetricType.COSINE:
-            return "vector_cosine_ops"
-        return ""
+        return self._require(self._OPCLASS, "operator class")
 
     def parse_metric_fun_op(self) -> LiteralString:
-        if self.metric_type == MetricType.COSINE:
-            return "<=>"
-        return ""
+        return self._require(self._OPERATOR, "distance operator")
 
     def parse_metric_fun_str(self) -> str:
-        if self.metric_type == MetricType.COSINE:
-            return "cosine_distance"
-        return ""
+        return self._require(self._DISTANCE_FN, "distance function")
 
     @abstractmethod
     def index_param(self) -> dict: ...

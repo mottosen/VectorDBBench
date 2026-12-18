@@ -188,20 +188,35 @@ class CaseRunner(BaseModel):
         log.info("Start performance case")
         try:
             m = Metric()
-            if drop_old:
-                if TaskStage.LOAD in self.config.stages:
-                    _, load_dur = self._load_train_data()
-                    build_dur = self._optimize()
-                    m.insert_duration = round(load_dur, 4)
-                    m.optimize_duration = round(build_dur, 4)
-                    m.load_duration = round(load_dur + build_dur, 4)
-                    log.info(
-                        f"Finish loading the entire dataset into VectorDB,"
-                        f" insert_duration={load_dur}, optimize_duration={build_dur}"
-                        f" load_duration(insert + optimize) = {m.load_duration}"
-                    )
-                else:
-                    log.info("Data loading skipped")
+            # GATED ON THE STAGE, NOT ON drop_old. This used to read `if drop_old:` with the
+            # stage check nested inside, which conflated two different things: whether the
+            # CLIENT should drop and recreate the table, and whether there is a load to do.
+            # Dropping is already handled separately, in _pre_run -> init_db(drop_old), so this
+            # outer condition only ever suppressed work the stage list had asked for -- and
+            # suppressed it SILENTLY: the case still returned ResultLabel.NORMAL with
+            # max_load_count=0 and insert_duration=0.0, i.e. a clean result for a load that
+            # never happened.
+            #
+            # Equivalent for every pre-existing caller: drop_old=True implies load=True
+            # (parse_task_stages still refuses dropping without loading), so LOAD is in stages
+            # whenever drop_old is true, and drop_old=False with load=False leaves LOAD out.
+            # The only newly reachable combination is load-without-drop, which the DiskANN
+            # ladder's L3 layer needs because the harness there owns the schema -- a
+            # HASH-partitioned table with the vector column at PLAIN storage, neither of which
+            # the client can create and neither of which can be added after the fact.
+            if TaskStage.LOAD in self.config.stages:
+                _, load_dur = self._load_train_data()
+                build_dur = self._optimize()
+                m.insert_duration = round(load_dur, 4)
+                m.optimize_duration = round(build_dur, 4)
+                m.load_duration = round(load_dur + build_dur, 4)
+                log.info(
+                    f"Finish loading the entire dataset into VectorDB,"
+                    f" insert_duration={load_dur}, optimize_duration={build_dur}"
+                    f" load_duration(insert + optimize) = {m.load_duration}"
+                )
+            else:
+                log.info("Data loading skipped")
             if TaskStage.SEARCH_SERIAL in self.config.stages or TaskStage.SEARCH_CONCURRENT in self.config.stages:
                 self._init_search_runner()
                 if TaskStage.SEARCH_CONCURRENT in self.config.stages:

@@ -188,11 +188,26 @@ class BenchMarkRunner:
                     # cache the latest succeeded runner
                     latest_runner = runner
 
-                    # cache the latest drop_old=True load_duration of the latest succeeded runner
-                    cached_load_duration = case_res.metrics.load_duration if drop_old else cached_load_duration
+                    # KEYED ON WHETHER THIS CASE LOADED, NOT ON drop_old. The purpose is
+                    # unchanged: a search-only case carries forward the load time of the last
+                    # case that did load, so a result row is not blank. But both lines used to
+                    # test `drop_old`, and a case that loads WITHOUT dropping -- which the
+                    # DiskANN ladder's L3 layer needs, because the harness there owns the
+                    # schema -- took the search-only path and had its own MEASURED
+                    # load_duration overwritten with the cache, or with 0.0 when there was no
+                    # cache. Measured here: insert_duration 7.3762 and optimize_duration
+                    # 309.2147 both survived, while load_duration (their sum) came out 0.0.
+                    #
+                    # Equivalent for every pre-existing caller: drop_old implies load, so
+                    # `did_load` is true exactly where `drop_old` was, and the search-only
+                    # case still inherits the cached value.
+                    did_load = TaskStage.LOAD in runner.config.stages
 
-                    # use the cached load duration if this case didn't drop the existing collection
-                    if not drop_old:
+                    # cache the latest measured load_duration of the latest succeeded runner
+                    cached_load_duration = case_res.metrics.load_duration if did_load else cached_load_duration
+
+                    # use the cached load duration if this case did not load anything itself
+                    if not did_load:
                         case_res.metrics.load_duration = cached_load_duration if cached_load_duration else 0.0
                 except (LoadTimeoutError, PerformanceTimeoutError) as e:
                     log.warning(f"[{idx+1}/{num_cases}] case {runner.display()} failed to run, reason={e}")

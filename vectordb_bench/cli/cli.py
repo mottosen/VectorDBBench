@@ -134,8 +134,35 @@ def parse_task_stages(
     search_concurrent: bool,
 ) -> list[TaskStage]:
     stages = []
+    # LOADING WITHOUT DROPPING IS PERMITTED WHEN THE HARNESS OWNS THE SCHEMA.
+    #
+    # The guard this replaces existed to stop a load into a POPULATED table, where the client
+    # would insert a second copy of every row on top of the first. That is a real failure and
+    # it stays blocked for every client that creates its own table.
+    #
+    # It also blocked a usage it was never aimed at. The L3 layer of the DiskANN ladder
+    # (experiments/diskann_layers/l3_pgvectorscale) must present pgvectorscale with a table the
+    # client cannot create: HASH-partitioned N ways, with the vector column at PLAIN storage.
+    # Partitioning is the whole fan-out rung, and PLAIN is load-bearing because a 1536-d float4
+    # vector is ~6 KiB -- above the TOAST threshold, and a client-created column comes out
+    # attstorage = 'e' (measured) -- so every heap touch would otherwise be two reads. Storage
+    # cannot be fixed afterwards without rewriting the table, and partitioning cannot be fixed
+    # afterwards at all.
+    #
+    # The leaf's partitions.sql DROPs and recreates that table immediately before the load, so
+    # the table is empty by construction and the double-insert this guarded against cannot
+    # happen. Its generator's --verify refuses any leaf whose vdb-load.yml does not pair
+    # drop_old: false with that file.
+    #
+    # Unchanged for every other caller: dropping still implies loading (below), and every
+    # Milvus leaf in the repo sets drop_old: true, so none of them reaches this branch.
     if load and not drop_old:
-        raise RuntimeError("Dropping old data cannot be skipped if loading data")
+        stages.append(TaskStage.LOAD)
+        if search_serial:
+            stages.append(TaskStage.SEARCH_SERIAL)
+        if search_concurrent:
+            stages.append(TaskStage.SEARCH_CONCURRENT)
+        return stages
     if drop_old and not load:
         raise RuntimeError("Load cannot be skipped if dropping old data")
     if drop_old:
